@@ -1,10 +1,12 @@
 CROSS_COMPILE ?=
 
-CC = $(CROSS_COMPILE)gcc
-CFLAGS = -O2 -g -Wall -Wextra
+CC ?= $(CROSS_COMPILE)gcc
+CFLAGS += -O2 -g -Wall -Wextra
 CFLAGS += -Wpedantic
 CFLAGS += -Werror
 CFLAGS += -pthread
+
+LDFLAGS ?=
 
 TARGET = aesdsocket 
 SRC = aesdsocket.c
@@ -13,6 +15,6 @@ SRC = aesdsocket.c
 all default: $(TARGET)
 
 $(TARGET): $(SRC) 
-	$(CC) $(CFLAGS) $(SRC) -o $(TARGET)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(SRC) -o $(TARGET)
 clean:
 	rm -f *.o $(TARGET)
