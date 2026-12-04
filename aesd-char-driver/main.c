@@ -20,6 +20,7 @@
 #include <linux/fs.h> // file_operations
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include "aesdchar.h"
@@ -33,8 +34,8 @@ struct aesd_dev aesd_device;
 
 int aesd_open(struct inode *inode, struct file *filp)
 {
-    (void)inode; //unused
     PDEBUG("open");
+    (void)inode; //unused
     filp->private_data = &aesd_device;
     return 0;
 }
@@ -50,13 +51,39 @@ int aesd_release(struct inode *inode, struct file *filp)
 ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
                 loff_t *f_pos)
 {
+    struct aesd_dev *dev = filp->private_data;
+    struct aesd_buffer_entry *entry;
+    size_t offset = 0;
+    size_t bytes;
     ssize_t retval = 0;
     PDEBUG("read %zu bytes with offset %lld",count,*f_pos);
-    /**
-     * TODO: handle read
-     */
+    // handle read
+    // allow signals to interrupt
+    if (mutex_lock_interruptible(&dev->lock)) return -ERESTARTSYS;
+    if (*f_pos < 0) {
+        retval = -EINVAL;
+        goto rtn;
+    }
 
-    
+    entry = aesd_circular_buffer_find_entry_offset_for_fpos(&dev->buffer, (size_t)*f_pos, &offset);
+    // entry is NULL when *f_pos is at or past the end
+    if (!entry) goto rtn; // retval is EOF
+
+    // limit bytes to count  
+    bytes = entry->size - offset;
+    if (bytes > count) bytes = count;
+
+    if (copy_to_user(buf, entry->buffptr + offset, bytes)) { // returns num of bytes not copied
+        retval = -EFAULT;
+        goto rtn;
+    }
+
+    // Copy successful. advance f_pos and return bytes copied
+    *f_pos += bytes;
+    retval = bytes;
+    rtn:
+        mutex_unlock(&dev->lock);
+        return retval;
 
     return retval;
 }
@@ -64,11 +91,74 @@ ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
 ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
                 loff_t *f_pos)
 {
+    struct aesd_dev *dev = filp->private_data;
+    char *new_pending;
+    size_t new_size;
+    size_t start = 0;
+    size_t i;
     ssize_t retval = -ENOMEM;
     PDEBUG("write %zu bytes with offset %lld",count,*f_pos);
-    /**
-     * TODO: handle write
-     */
+    // handle write
+    (void)f_pos; // unused
+    if (count == 0) return 0;
+    
+    if (mutex_lock_interruptible(&dev->lock)) {
+        return -ERESTARTSYS; 
+    }
+    
+    if(count > (size_t)-1 - dev->pending_size) {
+        retval = -EINVAL;
+        goto rtn;
+    }
+
+    new_size = dev->pending_size + count;
+    new_pending = kmalloc(new_size, GFP_KERNEL);
+    if (!new_pending) goto rtn;
+
+    if (dev->pending_size) memcpy(new_pending, dev->pending, dev->pending_size);
+    if (copy_from_user(new_pending + dev->pending_size, buf, count)) {
+        kfree(new_pending);
+        retval = -EFAULT;
+        goto rtn;
+    }
+
+    kfree(dev->pending);
+    dev->pending = new_pending;
+    dev->pending_size = new_size;
+
+    for (i = 0; i < dev->pending_size; i++) {
+        if (dev->pending[i] == '\n') {
+            size_t len = i - start + 1;
+            struct aesd_buffer_entry new_entry;
+            char *entry_buf = kmalloc(len, GFP_KERNEL);
+
+            if (!entry_buf) {
+                retval = -ENOMEM;
+                goto rtn;
+            }
+        
+            memcpy(entry_buf, dev->pending+start, len);
+            new_entry.buffptr = entry_buf;
+            new_entry.size = len;
+
+            if (dev->buffer.full) kfree(dev->buffer.entry[dev->buffer.in_offs].buffptr);
+            
+            aesd_circular_buffer_add_entry(&dev->buffer, &new_entry);
+            start = i + 1;
+        }
+    }
+
+    if (start > 0) {
+        memmove(dev->pending, dev->pending+start, dev->pending_size-start);
+        dev->pending_size -= start;
+    }
+
+    retval = count;
+    
+    rtn:
+        mutex_unlock(&dev->lock);
+        return retval;
+
     return retval;
 }
 struct file_operations aesd_fops = {
