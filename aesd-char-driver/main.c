@@ -11,36 +11,39 @@
  *
  */
 
+#include <linux/device.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/printk.h>
 #include <linux/types.h>
 #include <linux/cdev.h>
 #include <linux/fs.h> // file_operations
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/version.h>
 #include "aesdchar.h"
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
 
-MODULE_AUTHOR("Your Name Here"); /** TODO: fill in your name **/
+MODULE_AUTHOR("Bryson Cook");
 MODULE_LICENSE("Dual BSD/GPL");
 
 struct aesd_dev aesd_device;
 
 int aesd_open(struct inode *inode, struct file *filp)
 {
+    (void)inode; //unused
     PDEBUG("open");
-    /**
-     * TODO: handle open
-     */
+    filp->private_data = &aesd_device;
     return 0;
 }
 
 int aesd_release(struct inode *inode, struct file *filp)
 {
     PDEBUG("release");
-    /**
-     * TODO: handle release
-     */
+    (void)inode; //unused
+    filp->private_data = NULL;
     return 0;
 }
 
@@ -52,6 +55,9 @@ ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
     /**
      * TODO: handle read
      */
+
+    
+
     return retval;
 }
 
@@ -102,9 +108,11 @@ int aesd_init_module(void)
     }
     memset(&aesd_device,0,sizeof(struct aesd_dev));
 
-    /**
-     * TODO: initialize the AESD specific portion of the device
-     */
+    // AESD specific portion
+    mutex_init(&aesd_device.lock);
+    aesd_circular_buffer_init(&aesd_device.buffer);
+    aesd_device.pending = NULL;
+    aesd_device.pending_size = 0;
 
     result = aesd_setup_cdev(&aesd_device);
 
@@ -118,12 +126,23 @@ int aesd_init_module(void)
 void aesd_cleanup_module(void)
 {
     dev_t devno = MKDEV(aesd_major, aesd_minor);
-
+    uint8_t index;
+    struct aesd_buffer_entry *entry;
+    
     cdev_del(&aesd_device.cdev);
 
-    /**
-     * TODO: cleanup AESD specific poritions here as necessary
-     */
+    // cleanup AESD specific porition
+    kfree(aesd_device.pending);
+    aesd_device.pending = NULL;
+    aesd_device.pending_size = 0;
+
+    AESD_CIRCULAR_BUFFER_FOREACH(entry, &aesd_device.buffer, index) {
+        kfree(entry->buffptr);
+        entry->buffptr = NULL;
+        entry->size = 0;
+    }
+
+    mutex_unlock(&aesd_device.lock);
 
     unregister_chrdev_region(devno, 1);
 }

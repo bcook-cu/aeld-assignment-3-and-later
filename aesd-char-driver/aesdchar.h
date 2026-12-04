@@ -8,6 +8,11 @@
 #ifndef AESD_CHAR_DRIVER_AESDCHAR_H_
 #define AESD_CHAR_DRIVER_AESDCHAR_H_
 
+#include <linux/cdev.h>
+#include <linux/mutex.h>
+#include <linux/types.h>
+#include "aesd-circular-buffer.h"
+
 #define AESD_DEBUG 1  //Remove comment on this line to enable debug
 
 #undef PDEBUG             /* undef it, just in case */
@@ -25,10 +30,11 @@
 
 struct aesd_dev
 {
-    /**
-     * TODO: Add structure(s) and locks needed to complete assignment requirements
-     */
-    struct cdev cdev;     /* Char device structure      */
+    struct cdev cdev;                   // Char device structure
+    struct aesd_circular_buffer buffer; // Holds 10 most recent writes
+    struct mutex lock;                  // protects buffer and pending
+    char *pending;                      // unterminated unwritten buffer
+    size_t pending_size;                // length of pending buffer
 };
 
 
