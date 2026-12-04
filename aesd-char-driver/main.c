@@ -142,7 +142,7 @@ void aesd_cleanup_module(void)
         entry->size = 0;
     }
 
-    mutex_unlock(&aesd_device.lock);
+    mutex_destroy(&aesd_device.lock);
 
     unregister_chrdev_region(devno, 1);
 }
