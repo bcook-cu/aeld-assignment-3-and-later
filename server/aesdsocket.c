@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -16,15 +17,40 @@
 #include <time.h>
 #include <unistd.h>
 
-#define FILE_NAME "/var/tmp/aesdsocketdata"
+#ifndef USE_AESD_CHAR_DEVICE
+#define USE_AESD_CHAR_DEVICE 1
+#endif
+
+#if USE_AESD_CHAR_DEVICE
+#define DATA_PATH "/dev/aesdchar"
+#else
+#define DATA_PATH "/var/tmp/aesdsocketdata"
+#endif
+
 #define SERVER_PORT 9000
 #define TIMER_INTERVAL_SECONDS 10
 #define TIME_FORMAT "%a, %d %b %Y %H:%M:%S %z"
 
 int s_fd = -1;
 FILE *file = NULL;
+int data_fd = -1;
 volatile sig_atomic_t stop_requested = 0;
 int timer_stop = 0;
+
+static int data_open(void)
+{
+    if (data_fd >= 0) return 0;
+    #if USE_AESD_CHAR_DEVICE
+        data_fd = open(DATA_PATH, O_RDWR);
+    #else
+        data_fd = open(DATA_PATH, O_RDWR | O_CREAT | O_APPEND, 0644);
+    #endif
+    if (data_fd < 0) {
+        syslog(LOG_ERR, "open %s: %s", DATA_PATH, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
 
 pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -117,6 +143,7 @@ int send_chunk(int fd, const char *data, size_t len)
     return 0;
 }
 
+/*
 int send_file(int fd, FILE *file)
 {
     char buf[4096];
@@ -133,6 +160,46 @@ int send_file(int fd, FILE *file)
     if (ferror(file)) return -1;
     if (fseek(file, 0, SEEK_END) != 0) return -1;
     return 0;
+}*/
+
+static int write_all(int fd, const char *buf, size_t len)
+{
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int send_data(int client_fd)
+{
+    char buf[4096];
+    ssize_t n;
+
+    if (lseek(data_fd, 0, SEEK_SET) < 0) return -1;
+
+    for (;;) {
+        n = read(data_fd, buf, sizeof buf);
+        if (n > 0 ) {
+            if (send_chunk(client_fd, buf, (size_t)n) != 0) return -1;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    
+    #if !USE_AESD_CHAR_DEVICE
+        if(lseek(data_fd, 0, SEEK_END) < 0) return -1;
+    #endif
+    
+    return 0;
 }
 
 int write_packet(int fd, char *pkt, size_t len)
@@ -140,27 +207,16 @@ int write_packet(int fd, char *pkt, size_t len)
     int rc = 0;
 
     pthread_mutex_lock(&file_mutex);
-
-    if (fwrite(pkt, 1, len, file) != len)
-    {
-        syslog(LOG_ERR, "fwrite: %s", strerror(errno));
+    
+    if (data_open() != 0) {
         rc = -1;
-    }
-    else if (fflush(file) != 0)
+    } else if (write_all(data_fd, pkt, len) != 0)
     {
-        syslog(LOG_ERR, "fflush: %s", strerror(errno));
+        syslog(LOG_ERR, "write: %s", strerror(errno));
         rc = -1;
-    }
-    else if (send_file(fd, file) != 0)
+    } else if (send_data(fd) != 0)
     {
-        syslog(LOG_ERR, "send_file: %s", strerror(errno));
-        rc = -1;
-    }
-
-    clearerr(file);
-    if (fseek(file, 0, SEEK_END) != 0)
-    {
-        syslog(LOG_ERR, "fseek: %s", strerror(errno));
+        syslog(LOG_ERR, "send_data: %s", strerror(errno));
         rc = -1;
     }
 
@@ -439,7 +495,9 @@ int create_socket()
 int main(int argc, char *argv[])
 {
     int daemon = 0;
-    pthread_t timer_tid;
+    #if !USE_AESD_CHAR_DEVICE
+        pthread_t timer_tid;
+    #endif
     int err;
     struct pollfd pfd;
 
@@ -469,25 +527,24 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    file = fopen(FILE_NAME, "a+");
+    /*
+    file = fopen(DATA_PATH, "a+");
     if (file == NULL) {
         syslog(LOG_ERR, "fopen: %s", strerror(errno));
         close(s_fd);
         closelog();
         return -1;
-    }
+    }*/
 
-    err = pthread_create(&timer_tid, NULL, timer_thread, NULL);
-    if (err != 0) {
-        syslog(LOG_ERR, "pthread_create timer: %s", strerror(err));
-        fclose(file);
-        file = NULL;
-        remove(FILE_NAME);
-        close(s_fd);
-        closelog();
-        return -1;
-    }
-
+    #if !USE_AESD_CHAR_DEVICE
+        err = pthread_create(&timer_tid, NULL, timer_thread, NULL);
+        if (err != 0) {
+            syslog(LOG_ERR, "pthread_create timer: %s", strerror(err));
+            close(s_fd);
+            closelog();
+            return -1;
+        }
+    #endif 
     pfd.fd = s_fd;
     pfd.events = POLLIN;
 
@@ -539,17 +596,21 @@ int main(int argc, char *argv[])
     s_fd = -1;
 
     stop_clients();
-    stop_timer(timer_tid);
-
+    #if !USE_AESD_CHAR_DEVICE
+        stop_timer(timer_tid);
+    #endif
     pthread_mutex_lock(&file_mutex);
-    if (file != NULL) {
-        fclose(file);
-        file = NULL;
+    if (data_fd >= 0) {
+        close(data_fd);
+        data_fd = -1; 
     }
     pthread_mutex_unlock(&file_mutex);
 
-    if (remove(FILE_NAME) != 0 && errno != ENOENT)
-        syslog(LOG_ERR, "remove: %s", strerror(errno));
+
+    #if !USE_AESD_CHAR_DEVICE
+        if (remove(DATA_PATH) != 0 && errno != ENOENT)
+            syslog(LOG_ERR, "remove: %s", strerror(errno));
+    #endif
 
     syslog(LOG_INFO, "Server exiting");
     closelog();
