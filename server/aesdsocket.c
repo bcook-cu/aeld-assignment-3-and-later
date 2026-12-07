@@ -1,8 +1,10 @@
 #define _DEFAULT_SOURCE
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -16,6 +18,7 @@
 #include <sys/queue.h>
 #include <time.h>
 #include <unistd.h>
+#include "../aesd-char-driver/aesd_ioctl.h"
 
 #ifndef USE_AESD_CHAR_DEVICE
 #define USE_AESD_CHAR_DEVICE 1
@@ -177,12 +180,12 @@ static int write_all(int fd, const char *buf, size_t len)
     return 0;
 }
 
-static int send_data(int client_fd)
+static int send_data(int client_fd, int from_current)
 {
     char buf[4096];
     ssize_t n;
 
-    if (lseek(data_fd, 0, SEEK_SET) < 0) return -1;
+    if (!from_current && lseek(data_fd, 0, SEEK_SET) < 0) return -1;
 
     for (;;) {
         n = read(data_fd, buf, sizeof buf);
@@ -202,20 +205,106 @@ static int send_data(int client_fd)
     return 0;
 }
 
+/*
+ * Returns:
+ *   1  -> packet is a valid AESDCHAR_IOCSEEKTO:X,Y command
+ *   0  -> packet is an ordinary string
+ *  -1  -> packet has the command prefix but is malformed
+ */
+static int is_seek_cmd(const char *pkt, size_t len,
+                       uint32_t *write_cmd, uint32_t *write_offset)
+{
+    static const char prefix[] = "AESDCHAR_IOCSEEKTO:";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    char line[64];
+    char *p;
+    char *end;
+    uintmax_t x;
+    uintmax_t y;
+
+    if (len < prefix_len || memcmp(pkt, prefix, prefix_len) != 0)
+        return 0;
+
+    if (len >= sizeof(line))
+        return -1;
+
+    memcpy(line, pkt, len);
+    line[len] = '\0';
+
+    p = line + prefix_len;
+    if (!isdigit((unsigned char)*p))
+        return -1;
+
+    errno = 0;
+    x = strtoumax(p, &end, 10);
+    if (errno != 0 || end == p || *end != ',')
+        return -1;
+
+    p = end + 1;
+    if (!isdigit((unsigned char)*p))
+        return -1;
+
+    errno = 0;
+    y = strtoumax(p, &end, 10);
+    if (errno != 0 || end == p || x > UINT32_MAX || y > UINT32_MAX)
+        return -1;
+
+    while (*end != '\0') {
+        if (!isspace((unsigned char)*end))
+            return -1;
+        end++;
+    }
+
+    *write_cmd = (uint32_t)x;
+    *write_offset = (uint32_t)y;
+    return 1;
+}
+
+static int seek_packet(int client_fd, const char *pkt, size_t len)
+{
+    uint32_t write_cmd;
+    uint32_t write_offset;
+    struct aesd_seekto seekto;
+    int is_seek;
+    int rc = 0;
+
+    is_seek = is_seek_cmd(pkt, len, &write_cmd, &write_offset);
+    if (is_seek <= 0)
+        return is_seek;
+
+    seekto.write_cmd = write_cmd;
+    seekto.write_cmd_offset = write_offset;
+
+    pthread_mutex_lock(&file_mutex);
+
+    if (data_open() != 0) {
+        rc = -1;
+    } else if (ioctl(data_fd, AESDCHAR_IOCSEEKTO, &seekto) != 0) {
+        syslog(LOG_ERR, "ioctl AESDCHAR_IOCSEEKTO(%u,%u): %s",
+               (unsigned int)write_cmd, (unsigned int)write_offset,
+               strerror(errno));
+        rc = -1;
+    } else if (send_data(client_fd, 1) != 0) {
+        syslog(LOG_ERR, "send_data: %s", strerror(errno));
+        rc = -1;
+    }
+
+    pthread_mutex_unlock(&file_mutex);
+    return (rc == 0) ? 1 : -1;
+}
+
 int write_packet(int fd, char *pkt, size_t len)
 {
     int rc = 0;
 
     pthread_mutex_lock(&file_mutex);
-    
+
     if (data_open() != 0) {
         rc = -1;
-    } else if (write_all(data_fd, pkt, len) != 0)
-    {
+    } else if (write_all(data_fd, pkt, len) != 0) {
         syslog(LOG_ERR, "write: %s", strerror(errno));
         rc = -1;
-    } else if (send_data(fd) != 0)
-    {
+    } else if (send_data(fd, 0) != 0) {
         syslog(LOG_ERR, "send_data: %s", strerror(errno));
         rc = -1;
     }
@@ -258,11 +347,20 @@ int handle_client(int fd)
 
             if (buf[i] == '\n')
             {
-                if (write_packet(fd, pkt, pkt_len) != 0)
+                int seek_rc = seek_packet(fd, pkt, pkt_len);
+
+                if (seek_rc < 0)
                 {
                     rc = -1;
                     break;
                 }
+
+                if (seek_rc == 0 && write_packet(fd, pkt, pkt_len) != 0)
+                {
+                    rc = -1;
+                    break;
+                }
+
                 pkt_len = 0;
             }
         }
