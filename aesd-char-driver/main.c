@@ -32,6 +32,27 @@ MODULE_LICENSE("Dual BSD/GPL");
 
 struct aesd_dev aesd_device;
 
+static size_t aesd_buffer_size(struct aesd_circular_buffer *buffer)
+{
+    size_t total = 0;
+    uint8_t index = buffer->out_offs;
+    uint8_t count;
+    uint8_t i;
+
+    if (buffer->full) {
+        count = AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    } else {
+        count = (buffer->in_offs + AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED - buffer->out_offs) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+
+    for (i = 0; i < count; i++) {
+        total += buffer->entry[index].size;
+        index = (index + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+
+    return total;
+}
+
 int aesd_open(struct inode *inode, struct file *filp)
 {
     PDEBUG("open");
@@ -161,13 +182,51 @@ ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
 
     return retval;
 }
+
+loff_t aesd_llseek(struct file *filp, loff_t offset, int whence)
+{
+    struct aesd_dev *dev = filp->private_data;
+    loff_t new_pos;
+
+    PDEBUG("llseek offset %lld whence %d", offset, whence);
+
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    switch (whence) {
+        case SEEK_SET:
+             new_pos = offset;
+             break;
+    
+        case SEEK_CUR:
+             new_pos = filp->f_pos + offset;
+             break;
+        case SEEK_END:
+             new_pos = (loff_t)aesd_buffer_size(&dev->buffer) + offset;
+             break;
+        default:
+             mutex_unlock(&dev->lock);
+             return -EINVAL;
+    }
+
+    if (new_pos < 0) {
+        mutex_unlock(&dev->lock);
+        return -EINVAL;
+    }
+    
+    filp->f_pos = new_pos;
+    mutex_unlock(&dev->lock);
+
+    return new_pos;
+}
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
     .open =     aesd_open,
     .release =  aesd_release,
-    .llseek = default_llseek,
+    //.llseek = default_llseek,
+    .llseek = aesd_llseek,
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
